@@ -1,0 +1,7 @@
+{
+  "uuid": "linux-computer-use@EymenEfeEfe.github.io",
+  "name": "Windows for linux-computer-use",
+  "description": "Tells linux-computer-use which windows are open, so that it can keep an AI agent away from terminals and password windows.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/EymenEfeEfe/linux-computer-use"
+}

@@ -7,10 +7,10 @@
 //   input t TEXT         type TEXT, any language
 //   input s MS           wait
 //
-// Several of these may follow each other in one call.
+// Several of these may follow each other in one call. As soon as the file $STOP_FILE exists it lets go of everything and exits with 3.
+// Without arguments it says whether the compositor can be used (exit code 0). "input outputs" lists the monitors as X Y W H NAME.
 #define _GNU_SOURCE
 #include <linux/input-event-codes.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +23,7 @@
 
 #include "kb.h"
 #include "pt.h"
+#include "xo.h"
 
 // The plain keys. Characters a US keyboard does not have go on those the text does not need. (Not on F13 and up:
 // F20 is the key that mutes the microphone.)
@@ -46,17 +47,43 @@ static struct xkb_context *context;
 static struct xkb_keymap *keymap;
 static uint32_t given[PLAIN]; // the character on plain[i], if it is not the usual one
 static int down;      // the button that is held
-static volatile sig_atomic_t stopped;
+static const char *stop_file;
 
-static void on_stop(int sig) { (void)sig, stopped = 1; }
+static int stopped(void) { return stop_file && !access(stop_file, F_OK); }
+
+static struct zxdg_output_manager_v1 *layout;
+static struct monitor { struct wl_output *output; int x, y, w, h; char name[64]; } monitors[16];
+static int monitor_count;
+
+static void on_position(void *data, struct zxdg_output_v1 *o, int32_t x, int32_t y)
+{
+    (void)o;
+    ((struct monitor *)data)->x = x, ((struct monitor *)data)->y = y;
+}
+static void on_size(void *data, struct zxdg_output_v1 *o, int32_t w, int32_t h)
+{
+    (void)o;
+    ((struct monitor *)data)->w = w, ((struct monitor *)data)->h = h;
+}
+static void on_done(void *data, struct zxdg_output_v1 *o) { (void)data, (void)o; }
+static void on_name(void *data, struct zxdg_output_v1 *o, const char *name)
+{
+    (void)o;
+    snprintf(((struct monitor *)data)->name, sizeof monitors->name, "%s", name);
+}
+static void on_description(void *data, struct zxdg_output_v1 *o, const char *text) { (void)data, (void)o, (void)text; }
 
 static void on_global(void *data, struct wl_registry *r, uint32_t name, const char *what, uint32_t version)
 {
-    (void)data, (void)version;
+    (void)data;
     if (!strcmp(what, "zwlr_virtual_pointer_manager_v1"))
         pointers = wl_registry_bind(r, name, &zwlr_virtual_pointer_manager_v1_interface, 1);
     else if (!strcmp(what, "zwp_virtual_keyboard_manager_v1"))
         keyboards = wl_registry_bind(r, name, &zwp_virtual_keyboard_manager_v1_interface, 1);
+    else if (!strcmp(what, "zxdg_output_manager_v1"))
+        layout = wl_registry_bind(r, name, &zxdg_output_manager_v1_interface, version < 2 ? version : 2);
+    else if (!strcmp(what, "wl_output") && monitor_count < 16)
+        monitors[monitor_count++].output = wl_registry_bind(r, name, &wl_output_interface, 1);
     else if (!strcmp(what, "wl_seat") && !seat)
         seat = wl_registry_bind(r, name, &wl_seat_interface, 1);
 }
@@ -72,11 +99,11 @@ static uint32_t now(void)
 static void rest(int ms)
 {
     wl_display_roundtrip(display);
-    for (; ms > 0 && !stopped; ms -= 20)
+    for (; ms > 0 && !stopped(); ms -= 20)
         usleep((ms < 20 ? ms : 20) * 1000);
-    if (!stopped)
+    if (!stopped())
         return;
-    // Super+Esc: leave nothing pressed
+    // leave nothing pressed
     if (down) {
         zwlr_virtual_pointer_v1_button(pointer, now(), down, 0);
         zwlr_virtual_pointer_v1_frame(pointer);
@@ -288,6 +315,18 @@ static int number(char **args, int count, int i)
     return n;
 }
 
+static void list_outputs(void)
+{
+    static const struct zxdg_output_v1_listener listener = { on_position, on_size, on_done, on_name, on_description };
+    if (!layout)
+        fail("the compositor does not describe its monitors", NULL);
+    for (int i = 0; i < monitor_count; i++)
+        zxdg_output_v1_add_listener(zxdg_output_manager_v1_get_xdg_output(layout, monitors[i].output), &listener, &monitors[i]);
+    wl_display_roundtrip(display);
+    for (int i = 0; i < monitor_count; i++)
+        printf("%d %d %d %d %s\n", monitors[i].x, monitors[i].y, monitors[i].w, monitors[i].h, *monitors[i].name ? monitors[i].name : "?");
+}
+
 int main(int count, char **args)
 {
     static const struct wl_registry_listener listener = { on_global, on_gone };
@@ -299,8 +338,12 @@ int main(int count, char **args)
     wl_display_roundtrip(display);
     if (!pointers || !keyboards || !seat)
         fail("the compositor has no virtual input", NULL);
+    if (count == 2 && !strcmp(args[1], "outputs")) {
+        list_outputs();
+        return 0;
+    }
     context = xkb_context_new(0);
-    signal(SIGTERM, on_stop);
+    stop_file = getenv("STOP_FILE");
 
     for (int i = 1; i < count; i++) {
         char what = args[i][0];

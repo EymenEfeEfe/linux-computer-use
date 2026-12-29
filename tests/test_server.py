@@ -11,22 +11,33 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import server  # noqa: E402
 
-BINDS = [{"modmask": 0, "key": "F9"}, {"modmask": 12, "key": "T"}, {"modmask": 8, "key": "Return"}, {"modmask": 64, "key": ""}]
-MONITOR = {"name": "A", "focused": True, "x": 100, "y": 0, "width": 2560, "height": 1440, "scale": 1, "transform": 0}
+from desktops import base  # noqa: E402
+
+
+class Fake(base.Desktop):
+    name = "a test"
+
+    def __init__(self):
+        self.window, self.perform, self.is_locked = base.Window("1", ("firefox",), "Page", box=(100, 0, 800, 600)), mock.Mock(), False
+
+    def locked(self): return self.is_locked
+    def view(self): return base.View(100, 0, 2560, 1440)
+    def windows(self): return [self.window]
+    def focused(self): return self.window
+    def shortcuts(self): return {"f9", "alt+enter"}
+    def notify(self, text): pass
 
 
 class Fences(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
-        self.pressed = mock.Mock()
-        self.window = {"address": "0x1", "class": "firefox", "initialClass": "firefox"}
-        for name, value in {
-            "CONFIG": os.path.join(self.folder.name, "config.toml"), "STOP": os.path.join(self.folder.name, "stop"),
-            "hand": self.pressed, "after": lambda what, pause=0: what, "focused": lambda: self.window,
-            "ask": lambda what: {"binds": BINDS, "locked": {"locked": False}, "monitors": [MONITOR]}[what],
-        }.items():
-            patch = mock.patch.object(server, name, value)
+        self.desktop = Fake()
+        self.pressed = self.desktop.perform
+        stop = os.path.join(self.folder.name, "stop")
+        for where, name, value in ((server, "CONFIG", os.path.join(self.folder.name, "config.toml")), (base, "STOP", stop),
+                                   (server, "desktop", self.desktop), (server, "after", lambda what, pause=0: what)):
+            patch = mock.patch.object(where, name, value)
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -41,26 +52,26 @@ class Fences(unittest.TestCase):
 
     def test_windows_that_are_only_looked_at(self):
         for name in ("kitty", "org.gnome.Terminal", "Alacritty", "org.keepassxc.KeePassXC", "claude-desktop", "Codex", "polkit-gnome-authentication-agent-1"):
-            self.assertTrue(server.fenced({"class": name}), name)
+            self.assertTrue(server.fenced(name), name)
         for name in ("firefox", "steam", "org.gnome.Nautilus", "startpage"):
-            self.assertFalse(server.fenced({"class": name}), name)
-        self.assertTrue(server.fenced({"class": "renamed", "initialClass": "kitty"}))
+            self.assertFalse(server.fenced(name), name)
+        self.assertTrue(server.fenced("renamed", "kitty"))
 
     def test_config_adds_windows_and_keys(self):
         self.write('look_only = ["steam.*"]\nallow_keys = ["super+2", "Alt + Return"]\n')
-        self.assertTrue(server.fenced({"class": "steam_app_1"}))
-        self.assertTrue(server.fenced({"class": "kitty"}))
+        self.assertTrue(server.fenced("steam_app_1"))
+        self.assertTrue(server.fenced("kitty"))
         server.press_key("win+2")
         server.press_key("alt+enter")
         self.assertEqual(self.pressed.call_count, 2)
 
     def test_a_broken_config_opens_nothing(self):
-        for text in ("look_only = [", 'look_only = "steam"', 'lookonly = ["steam"]', 'look_only = ["("]'):
+        for text in ("look_only = [", 'look_only = "steam"', 'lookonly = ["steam"]', 'look_only = ["("]', "without_fences = 1"):
             self.write(text)
             self.refuses(server.press_key, "a")
 
     def test_keys_that_belong_to_the_user(self):
-        for key in ("super+q", "Win+Return", "meta+escape", "f9", "ctrl+alt+t", "alt+enter", "ctrl+alt+f3", "alt+ctrl+Delete"):
+        for key in ("super+q", "Win+Return", "meta+escape", "f9", "ctrl+alt+t", "alt+enter", "ctrl+alt+f3", "alt+ctrl+Delete", "alt+f2"):
             self.refuses(server.press_key, key)
 
     def test_the_stop_key_cannot_be_allowed(self):
@@ -70,21 +81,40 @@ class Fences(unittest.TestCase):
 
     def test_ordinary_keys(self):
         server.press_key("Control+Shift+T", 2)
-        self.pressed.assert_called_once_with("k", "ctrl+shift+t", "k", "ctrl+shift+t")
+        self.pressed.assert_called_once_with((("key", "ctrl+shift+t"),) * 2)
 
     def test_no_keys_or_text_for_a_terminal(self):
-        self.window = {"address": "0x2", "class": "kitty"}
+        self.desktop.window = base.Window("2", ("kitty",), "", box=(100, 0, 800, 600))
         self.refuses(server.press_key, "enter")
         self.refuses(server.type_text, "ls")
+        self.refuses(server.click, 5, 5)
+        self.refuses(server.drag, 1200, 700, 5, 5)
+
+    def test_acting_needs_to_know_the_windows(self):
+        self.desktop.knows_windows = False
+        self.refuses(server.call, "press_key", {"key": "a"})
+        self.write("without_fences = true")
+        server.call("press_key", {"key": "a"})
+        self.pressed.assert_called_once()
+
+    def test_nothing_while_locked_or_in_a_dialog_of_the_desktop(self):
+        self.desktop.is_locked = True
+        self.refuses(server.call, "press_key", {"key": "a"})
+        self.desktop.is_locked, self.desktop.modal = False, lambda: True
+        self.refuses(server.call, "press_key", {"key": "a"})
+
+    def test_shortcuts_of_sway_and_i3(self):
+        text = "set $mod Mod4\nset $alt Mod1\nbindsym $mod+Shift+q kill\nbindsym --locked $alt+Return exec foot\n"
+        self.assertEqual(base.bindings(text), {"shift+super+q", "alt+enter"})
 
     def test_stop_comes_before_every_tool(self):
-        open(server.STOP, "w").close()
+        open(base.STOP, "w").close()
         for name in server.TOOLS:
             given = {n: 1 for n in server.TOOLS[name][4]}
             self.refuses(server.call, name, given)
 
     def test_picture_to_desktop(self):
-        screen = server.Screen()
+        screen = server.Picture()
         self.assertEqual(screen.point(0, 0), (100, 0))
         self.assertEqual(screen.point(640, 360), (1380, 720))
         self.assertEqual(screen.point(1280, 720), (2659, 1439))
@@ -102,7 +132,7 @@ class Protocol(unittest.TestCase):
         text = "\n".join(a if isinstance(a, str) else json.dumps(a) for a in asked)
         done = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "server.py")], input=text, capture_output=True, text=True, timeout=10)
         first, tools, unknown = map(json.loads, done.stdout.splitlines())
-        self.assertEqual(first["result"]["serverInfo"]["name"], "hypr-computer-use")
+        self.assertEqual(first["result"]["serverInfo"]["name"], "linux-computer-use")
         self.assertEqual(len(tools["result"]["tools"]), len(server.TOOLS))
         self.assertEqual(unknown["error"]["code"], -32601)
 
